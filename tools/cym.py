@@ -51,6 +51,7 @@ SAFETY_RANK = {name: i for i, name in enumerate(SAFETY_ORDER)}
 PROTECTED_PATTERNS = [
     r"^android$", r"^oplus$", r"systemui", r"^com\.android\.settings", r"telecom",
     r"telephony", r"dialer", r"incallui", r"\.mms", r"messaging",
+    r"cellbroadcast", r"^com\.android\.stk\.", r"^com\.android\.stk$",
     r"inputmethod", r"latin", r"keyboard", r"^com\.android\.vending$",
     r"^com\.google\.android\.gms", r"^com\.google\.android\.gsf",
     r"setupwizard", r"provision", r"keystore", r"keychain",

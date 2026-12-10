@@ -5,40 +5,61 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.ActivityNotFoundException
+import android.content.res.Configuration
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
+import android.os.UserHandle
 import android.provider.Settings
+import android.util.LruCache
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.MenuItem
+import android.view.inputmethod.EditorInfo
+import android.widget.ImageView
+import android.widget.HorizontalScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.isVisible
+import androidx.core.view.updatePadding
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.appbar.MaterialToolbar
+import com.google.android.material.appbar.AppBarLayout
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.checkbox.MaterialCheckBox
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.textfield.TextInputEditText
 import rikka.shizuku.Shizuku
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity() {
+    companion object {
+        private val changingPackages = AtomicBoolean()
+    }
 
     data class Row(
         val id: String,
@@ -67,8 +88,9 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var deviceName: TextView
     private lateinit var deviceSub: TextView
-    private lateinit var brandNotes: TextView
-    private lateinit var shizukuCard: MaterialCardView
+    private lateinit var deviceCard: View
+    private lateinit var deviceCounts: TextView
+    private lateinit var emptyApps: TextView
     private lateinit var shizukuStatus: TextView
     private lateinit var shizukuAction: MaterialButton
     private lateinit var summary: TextView
@@ -77,16 +99,25 @@ class MainActivity : AppCompatActivity() {
     private lateinit var filters: ChipGroup
     private lateinit var searchInput: TextInputEditText
     private lateinit var actionBar: MaterialCardView
-    private lateinit var selectedCount: TextView
     private lateinit var runButton: MaterialButton
+    private lateinit var header: AppBarLayout
+    private var appCounts = ""
+    private var allCounts = ""
+    private var keyboardVisible = false
+    private val compactHeight get() = resources.configuration.screenHeightDp < 480
 
     private val all = mutableListOf<Row>()
     private val shown = mutableListOf<Row>()
-    private val adapter = Adapter()
+    private val adapter by lazy { Adapter() }
     private val main = Handler(Looper.getMainLooper())
 
     private var filter = Filter.SUGGESTED
     private var query = ""
+    private var sort = AppSort.IMPACT
+
+    private enum class AppSort(val label: String) {
+        IMPACT("Impact"), NAME("App name"), PACKAGE("Package name")
+    }
 
     /** Matches scripts/debloat.sh. AGENTS.md: not six, not "just this once". */
     private val batchSize = 5
@@ -101,6 +132,12 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         setSupportActionBar(findViewById(R.id.toolbar))
         bindViews()
+        configureInsets()
+        filter = Filter.values().firstOrNull { it.name == savedInstanceState?.getString("filter") }
+            ?: Filter.SUGGESTED
+        sort = AppSort.values().firstOrNull { it.name == savedInstanceState?.getString("sort") }
+            ?: AppSort.IMPACT
+        searchInput.setText(savedInstanceState?.getString("query").orEmpty())
 
         db = try {
             Db.load(this)
@@ -123,8 +160,49 @@ class MainActivity : AppCompatActivity() {
         Shizuku.addBinderReceivedListenerSticky(binderReceived)
         Shizuku.addBinderDeadListener(binderDead)
 
-        scan()
+        val selected = savedInstanceState?.getStringArrayList("selected").orEmpty().toSet()
+        scan(selected)
         refresh()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::backup.isInitialized) refresh()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("filter", filter.name)
+        outState.putString("sort", sort.name)
+        outState.putString("query", searchInput.text?.toString())
+        outState.putStringArrayList("selected", ArrayList(all.filter { it.selected }.map { it.id }))
+    }
+
+    private fun configureInsets() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val screen = findViewById<View>(R.id.screen)
+        val night = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+            Configuration.UI_MODE_NIGHT_YES
+        WindowCompat.getInsetsController(window, screen).apply {
+            isAppearanceLightStatusBars = !night
+            isAppearanceLightNavigationBars = !night
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(screen) { view, insets ->
+            val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
+                WindowInsetsCompat.Type.displayCutout())
+            val keyboard = insets.getInsets(WindowInsetsCompat.Type.ime())
+            view.updatePadding(safe.left, safe.top, safe.right, maxOf(safe.bottom, keyboard.bottom))
+            val isTyping = insets.isVisible(WindowInsetsCompat.Type.ime())
+            if (keyboardVisible != isTyping) {
+                keyboardVisible = isTyping
+                deviceCard.isVisible = !compactHeight && !isTyping
+                findViewById<View>(R.id.shizukuCard).isVisible = !isTyping
+                (filters.parent as View).isVisible = !compactHeight || !isTyping
+                (summary.parent as View).isVisible = !compactHeight || !isTyping
+                updateActionBar()
+            }
+            insets
+        }
     }
 
     override fun onDestroy() {
@@ -137,8 +215,8 @@ class MainActivity : AppCompatActivity() {
     private fun bindViews() {
         deviceName = findViewById(R.id.deviceName)
         deviceSub = findViewById(R.id.deviceSub)
-        brandNotes = findViewById(R.id.brandNotes)
-        shizukuCard = findViewById(R.id.shizukuCard)
+        deviceCounts = findViewById(R.id.deviceCounts)
+        emptyApps = findViewById(R.id.emptyApps)
         shizukuStatus = findViewById(R.id.shizukuStatus)
         shizukuAction = findViewById(R.id.shizukuAction)
         summary = findViewById(R.id.summary)
@@ -147,16 +225,27 @@ class MainActivity : AppCompatActivity() {
         filters = findViewById(R.id.filters)
         searchInput = findViewById(R.id.searchInput)
         actionBar = findViewById(R.id.actionBar)
-        selectedCount = findViewById(R.id.selectedCount)
         runButton = findViewById(R.id.runButton)
+        header = findViewById(R.id.header)
+
+        deviceCard = findViewById(R.id.deviceCard)
+        deviceCard.setOnClickListener { showDeviceDetails() }
+        deviceCard.isVisible = !compactHeight
 
         listView.layoutManager = LinearLayoutManager(this)
         listView.adapter = adapter
+        actionBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateListPadding() }
+        searchInput.setOnEditorActionListener { _, action, _ ->
+            if (action != EditorInfo.IME_ACTION_SEARCH) return@setOnEditorActionListener false
+            hideKeyboard()
+            true
+        }
+        findViewById<MaterialButton>(R.id.sortApps).setOnClickListener { chooseSort() }
 
         searchInput.addTextChangedListener(object : TextWatcher {
             override fun afterTextChanged(s: Editable?) {
                 query = s?.toString()?.trim()?.lowercase() ?: ""
-                applyFilter()
+                applyFilter(scrollToTop = true)
             }
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -172,20 +261,22 @@ class MainActivity : AppCompatActivity() {
     private fun fatal(message: String) {
         shizukuStatus.text = message
         shizukuAction.isEnabled = false
-        deviceName.text = "Clean Your Mobile"
+        runButton.isEnabled = false
+        deviceName.setText(R.string.app_name)
     }
 
     private fun buildFilterChips() {
         // The selected chip has to be unmistakable: at default Material tinting
         // on this dark palette, checked and unchecked were nearly identical.
-        val accent = androidx.core.content.ContextCompat.getColor(this, R.color.cym_accent)
-        val onAccent = androidx.core.content.ContextCompat.getColor(this, R.color.cym_on_accent)
+        val accent = androidx.core.content.ContextCompat.getColor(this, R.color.glass_fill)
+        val onAccent = androidx.core.content.ContextCompat.getColor(this, R.color.cym_foreground)
         val muted = androidx.core.content.ContextCompat.getColor(this, R.color.cym_muted_foreground)
         val border = androidx.core.content.ContextCompat.getColor(this, R.color.cym_border)
         val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
 
         for (f in Filter.values()) {
             val chip = Chip(this).apply {
+                id = View.generateViewId()
                 text = f.label
                 isCheckable = true
                 isChecked = f == filter
@@ -195,30 +286,39 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(
                     android.content.res.ColorStateList(states, intArrayOf(onAccent, muted))
                 )
-                chipStrokeWidth = resources.displayMetrics.density * 1f
+                chipStrokeWidth = 0f
+                shapeAppearanceModel = shapeAppearanceModel.toBuilder()
+                    .setAllCornerSizes(resources.displayMetrics.density * 18f).build()
+                textSize = 12f
                 chipStrokeColor = android.content.res.ColorStateList(
                     states, intArrayOf(accent, border)
                 )
                 isCheckedIconVisible = false
                 setOnClickListener {
                     filter = f
-                    applyFilter()
+                    applyFilter(scrollToTop = true)
                 }
             }
             filters.addView(chip)
         }
+        syncFilterChips()
     }
 
     /**
-     * Reflect a filter change made in code - importing a preset switches to
-     * "Everything" so the selection is visible - in the chip row, which
-     * otherwise keeps showing the old one as checked.
+     * Keep programmatic filter changes visible in the horizontal chip row.
      */
     private fun syncFilterChips() {
         val values = Filter.values()
         for (i in 0 until filters.childCount) {
             val chip = filters.getChildAt(i) as? Chip ?: continue
             if (i < values.size) chip.isChecked = values[i] == filter
+        }
+        filters.post {
+            val selected = filters.getChildAt(filter.ordinal) ?: return@post
+            val scroll = filters.parent as HorizontalScrollView
+            if (selected.left < scroll.scrollX || selected.right > scroll.scrollX + scroll.width) {
+                scroll.smoothScrollTo((selected.left + selected.right - scroll.width) / 2, 0)
+            }
         }
     }
 
@@ -234,7 +334,7 @@ class MainActivity : AppCompatActivity() {
         return Guard.LiveState(home, ime)
     }
 
-    private fun scan() {
+    private fun scan(selected: Set<String> = all.filter { it.selected }.map { it.id }.toSet()) {
         val installed = packageManager.getInstalledApplications(0)
         val names = installed.map { it.packageName }
         brand = Brand.detect(this, names)
@@ -256,13 +356,6 @@ class MainActivity : AppCompatActivity() {
             val id = app.packageName
             val entry = db.packages[id]
             if (entry == null) {
-                // Not in the database, but the never-touch list still covers it.
-                // Counting these as "unknown" made the guard look far less
-                // active than it is. Same fix as the one in tools/scan.py.
-                if (db.essentials.contains(id)) {
-                    blocked++
-                    continue
-                }
                 // Previously this just `continue`d, so an installed package the
                 // database did not know never appeared anywhere in the app. On
                 // an oplus phone that is a large slice of what is installed,
@@ -321,61 +414,122 @@ class MainActivity : AppCompatActivity() {
             val reason = Guard.blockReason(id, db, live)
             if (reason != null) blocked++
             if (!app.enabled) off++
-            all.add(Row(id, entry, Priority.of(entry), reason, !app.enabled))
+            all.add(Row(id, entry, Priority.of(entry), reason, !app.enabled,
+                selected = app.enabled && reason == null && id in selected))
         }
 
-        // Highest impact first, then most cautious last within each band.
-        all.sortWith(compareBy({ it.priority.ordinal }, { it.entry.rank }, { it.entry.name }))
-
-        deviceName.text = Build.MANUFACTURER.replaceFirstChar { it.uppercase() } +
-            " " + Build.MODEL
-        deviceSub.text = buildString {
-            append(brand.displayName)
-            if (brand.osName.isNotBlank()) append(" · ").append(brand.osName)
-            append(" · Android ").append(Build.VERSION.RELEASE)
-        }
-        if (brand.notes.isNotBlank()) {
-            brandNotes.text = brand.notes
-            brandNotes.visibility = View.VISIBLE
-        } else {
-            brandNotes.visibility = View.GONE
-        }
-
-        summary.text = installed.size.toString() + " installed · " + recognised +
-            " recognised · " + blocked + " protected · " + unrated + " unrated · " +
-            off + " already off · " + regular + " regular apps left alone"
-
+        val maker = Build.MANUFACTURER.takeUnless { it.equals("unknown", ignoreCase = true) ||
+            Build.MODEL.startsWith(it, ignoreCase = true) }
+        deviceName.text = listOfNotNull(maker?.replaceFirstChar { it.uppercase() }, Build.MODEL)
+            .joinToString(" ")
+        deviceSub.text = listOf(brand.displayName, brand.osName, "Android ${Build.VERSION.RELEASE}")
+            .filter { it.isNotBlank() && !it.equals("unknown", ignoreCase = true) }
+            .distinct()
+            .joinToString(" · ")
+        deviceCounts.text = all.size.toString()
+        findViewById<TextView>(R.id.deviceDisabled).text = "$off disabled"
+        appCounts = "${all.size} system apps\n$recognised rated by the database\n" +
+            "$blocked protected\n$unrated unrated\n$off disabled"
+        allCounts = "$regular regular apps left alone · ${installed.size} installed in total"
         applyFilter()
     }
 
-    private fun applyFilter() {
+    private fun applyFilter(scrollToTop: Boolean = false) {
         shown.clear()
         for (row in all) {
             val passesFilter = when (filter) {
                 Filter.SUGGESTED -> row.actionable && row.priority != Priority.LOW &&
                     row.entry.safety == "Recommended"
                 Filter.HIGH_IMPACT -> row.actionable && row.priority == Priority.HIGH
-                Filter.ALL -> row.actionable
-                // Unrated rows are non-actionable too, so keep them out of
-                // "Protected" or they would bury the genuinely protected ones.
-                Filter.KEPT -> !row.actionable && !row.unrated
+                Filter.ALL -> true
+                Filter.KEPT -> row.blockedBecause != null && !row.unrated
                 Filter.UNRATED -> row.unrated
+                Filter.DISABLED -> row.alreadyOff
+                Filter.SELECTED -> row.selected && row.actionable
             }
             if (!passesFilter) continue
             if (query.isNotEmpty() && !row.searchKey.contains(query)) continue
             shown.add(row)
         }
+        val order: Comparator<Row> = when (sort) {
+            AppSort.IMPACT -> compareBy<Row>({ it.priority.ordinal }, { it.entry.rank }, { it.entry.name.lowercase() })
+            AppSort.NAME -> compareBy { it.entry.name.lowercase() }
+            AppSort.PACKAGE -> compareBy { it.id }
+        }
+        shown.sortWith(order.thenBy { it.id })
         adapter.notifyDataSetChanged()
+        if (scrollToTop) listView.scrollToPosition(0)
+        summary.text = resources.getQuantityString(R.plurals.apps_shown, shown.size, shown.size)
+        emptyApps.text = when {
+            query.isNotEmpty() -> "No matches. Try a different search or filter."
+            filter == Filter.SELECTED -> "Select apps using the checkboxes beside their names."
+            filter == Filter.DISABLED -> "No system apps are currently disabled."
+            filter == Filter.SUGGESTED -> "No suggested apps for this device. Browse all system apps to see the rest."
+            else -> "No apps match this filter."
+        }
+        emptyApps.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
         updateActionBar()
     }
 
     private fun updateActionBar() {
-        val n = all.count { it.selected }
-        if (n == 0) {
-            actionBar.visibility = View.GONE
-        } else {
-            actionBar.visibility = View.VISIBLE
-            selectedCount.text = n.toString() + " selected"
+        val count = all.count { it.selected && it.actionable }
+        val visible = count > 0 && !keyboardVisible
+        if (actionBar.isVisible != visible && actionBar.isLaidOut &&
+            android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            android.transition.TransitionManager.beginDelayedTransition(
+                actionBar.parent as ViewGroup,
+                android.transition.TransitionSet()
+                    .addTransition(android.transition.Fade())
+                    .addTransition(android.transition.Slide(android.view.Gravity.BOTTOM)
+                        .addTarget(actionBar))
+                    .setDuration(240)
+            )
+        }
+        actionBar.isVisible = visible
+        runButton.text = getString(R.string.review_selection, count)
+        runButton.isEnabled = !changingPackages.get()
+        updateListPadding()
+    }
+
+    private fun updateListPadding() {
+        val extra = if (actionBar.visibility == View.VISIBLE) actionBar.height else 0
+        val bottom = (12 * resources.displayMetrics.density).toInt() + extra
+        if (listView.paddingBottom != bottom) listView.updatePadding(bottom = bottom)
+    }
+
+    private fun chooseSort() {
+        val choices = AppSort.values()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Sort apps by")
+            .setSingleChoiceItems(choices.map { it.label }.toTypedArray(), sort.ordinal) { dialog, index ->
+                sort = choices[index]
+                applyFilter(scrollToTop = true)
+                dialog.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showDeviceDetails() {
+        if (!::brand.isInitialized) return
+        MaterialAlertDialogBuilder(this)
+            .setTitle(deviceName.text)
+            .setMessage(listOf(deviceSub.text, appCounts, allCounts, brand.notes)
+                .filter { it.isNotBlank() }.joinToString("\n\n"))
+            .setPositiveButton("Close", null)
+            .show()
+    }
+
+    private fun hideKeyboard() {
+        WindowCompat.getInsetsController(window, searchInput).hide(WindowInsetsCompat.Type.ime())
+        searchInput.clearFocus()
+    }
+
+    private fun focusSearch() {
+        header.setExpanded(true, false)
+        searchInput.requestFocus()
+        searchInput.post {
+            WindowCompat.getInsetsController(window, searchInput).show(WindowInsetsCompat.Type.ime())
         }
     }
 
@@ -392,17 +546,12 @@ class MainActivity : AppCompatActivity() {
         ShizukuOps.setManagerInstalled(shizukuManagerInstalled())
         when (ShizukuOps.state()) {
             ShizukuOps.State.NOT_INSTALLED -> showShizuku(
-                "Shizuku is not installed. It is what lets this app change apps " +
-                    "without root.\n\nGet the GitHub release from " +
-                    "github.com/RikkaApps/Shizuku - the Play Store build is older " +
-                    "and has no Android 16 support.",
-                "Re-check"
-            ) { refresh() }
+                "Shizuku is needed to change apps.",
+                "Set up"
+            ) { showShizukuSetup() }
 
             ShizukuOps.State.NOT_RUNNING -> showShizuku(
-                "Shizuku is installed but not running.\n\nOpen it and start the " +
-                    "service: pair over Wireless debugging on Android 11+, or start " +
-                    "it from a computer over ADB. Android clears it on every reboot.",
+                "Shizuku is stopped.",
                 "Open Shizuku"
             ) {
                 packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
@@ -410,174 +559,346 @@ class MainActivity : AppCompatActivity() {
             }
 
             ShizukuOps.State.NEEDS_PERMISSION -> showShizuku(
-                "Shizuku is running and this app needs your permission to use it.",
+                "Shizuku permission required.",
                 "Grant access"
             ) { ShizukuOps.requestPermission() }
 
             ShizukuOps.State.READY -> {
-                shizukuCard.visibility = View.GONE
-                runButton.isEnabled = true
+                shizukuStatus.text = "Shizuku connected"
+                shizukuAction.visibility = View.GONE
             }
         }
     }
 
     private fun showShizuku(text: String, button: String, action: () -> Unit) {
-        shizukuCard.visibility = View.VISIBLE
         shizukuStatus.text = text
+        shizukuAction.visibility = View.VISIBLE
         shizukuAction.text = button
         shizukuAction.setOnClickListener { action() }
-        runButton.isEnabled = false
+    }
+
+    private fun showShizukuSetup() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Set up Shizuku")
+            .setMessage("Install Shizuku, then start it with Wireless debugging on Android 11 or later, " +
+                "or use ADB from a computer. After a reboot, start Shizuku again.")
+            .setNegativeButton("Close", null)
+            .setPositiveButton("Get Shizuku") { _, _ ->
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/RikkaApps/Shizuku/releases")))
+                } catch (_: ActivityNotFoundException) {
+                    Toast.makeText(this, "Open github.com/RikkaApps/Shizuku on another device.", Toast.LENGTH_LONG).show()
+                }
+            }
+            .show()
     }
 
     // ------------------------------------------------------------- the run --
 
     private fun confirmAndRun() {
-        if (ShizukuOps.state() != ShizukuOps.State.READY) {
-            Toast.makeText(this, "Shizuku is not connected", Toast.LENGTH_SHORT).show()
-            return
-        }
         val chosen = all.filter { it.selected && it.actionable }
         if (chosen.isEmpty()) return
+        hideKeyboard()
+        val ready = ShizukuOps.state() == ShizukuOps.State.READY
 
-        val preview = chosen.take(10).joinToString("\n") { "• " + it.entry.name }
-        val more = if (chosen.size > 10) "\n…and " + (chosen.size - 10) + " more" else ""
-        AlertDialog.Builder(this)
-            .setTitle("Disable " + chosen.size + " app" + (if (chosen.size == 1) "" else "s") + "?")
+        val preview = chosen.groupBy { it.entry.category }.entries.joinToString("\n\n") { (category, rows) ->
+            category.replace('_', ' ').replaceFirstChar { it.uppercase() } + "\n" +
+                rows.joinToString("\n\n") {
+                    "${it.entry.name} (${it.id})\n${it.entry.description}\n" +
+                        "If disabled: ${it.entry.ifRemoved}\nDatabase rating: ${it.entry.safety}"
+                }
+        }
+        val review = MaterialAlertDialogBuilder(this)
+            .setTitle("Review " + chosen.size + " app" + (if (chosen.size == 1) "" else "s"))
             .setMessage(
-                preview + more +
-                    "\n\nThey are disabled, not uninstalled. Nothing is deleted and " +
-                    "Restore puts them back.\n\nA snapshot of the phone is saved first."
+                "Disabling keeps app data. A snapshot is saved before the first change.\n\n" +
+                    preview
             )
             .setNegativeButton("Cancel", null)
-            .setPositiveButton("Disable") { _, _ -> run(chosen) }
-            .show()
+            .setNeutralButton("Edit selection") { _, _ ->
+                searchInput.setText("")
+                filter = Filter.SELECTED
+                syncFilterChips()
+                header.setExpanded(true)
+                applyFilter(scrollToTop = true)
+            }
+        if (ready) {
+            review.setPositiveButton("Disable") { _, _ -> run(chosen) }
+        } else {
+            review.setPositiveButton("Set up") { _, _ -> showShizukuSetup() }
+        }
+        review.show()
     }
 
     private fun run(chosen: List<Row>) {
+        if (!beginPackageChange()) return
         runButton.isEnabled = false
         progress.visibility = View.VISIBLE
         progress.max = chosen.size
         progress.progress = 0
 
         thread {
-            // AGENTS.md rule 4: the record and the baseline exist before the
-            // first change, not after the last one.
-            backup.captureSnapshot(brand)
-            backup.startSession()
-
             var done = 0
-            var failed = 0
+            var attempted = 0
             var consecutive = 0
             val problems = mutableListOf<String>()
 
-            for ((i, row) in chosen.withIndex()) {
-                // The guard runs again here: the default launcher or keyboard
-                // may have changed since the scan.
-                val reason = Guard.blockReason(row.id, db, liveState())
-                if (reason != null) {
-                    problems.add(row.entry.name + ": refused, " + reason)
-                    failed++
-                    continue
-                }
-
-                val reply = ShizukuOps.disable(row.id)
-                if (reply.ok) {
-                    backup.recordDisabled(row.id)
-                    done++
-                    consecutive = 0
-                } else {
-                    failed++
-                    consecutive++
-                    problems.add(row.entry.name + ": " + ShizukuOps.explainFailure(reply.output))
-                    if (consecutive >= maxConsecutiveFailures) {
-                        problems.add(
-                            "Stopped after " + consecutive + " failures in a row — " +
-                                "something systemic changed rather than one awkward app."
-                        )
-                        break
+            try {
+                check(!Guard.guardUnusable(db)) { "The essential package list is unavailable." }
+                check(hasHome()) { "No launcher answers HOME. The run did not start." }
+                backup.captureSnapshot(brand)
+                backup.startSession()
+                for (batch in chosen.chunked(batchSize)) {
+                    val attemptedChanges = mutableListOf<Row>()
+                    var verifiedInBatch = 0
+                    try {
+                        for (row in batch) {
+                            val app = try {
+                                packageManager.getApplicationInfo(row.id, 0)
+                            } catch (_: PackageManager.NameNotFoundException) {
+                                null
+                            }
+                            val reason = Guard.blockReason(row.id, db, liveState()) ?: when {
+                                app == null -> "package is no longer installed"
+                                app.flags and ApplicationInfo.FLAG_SYSTEM == 0 -> "package is not a system app"
+                                !app.enabled -> "package is already disabled"
+                                else -> null
+                            }
+                            if (reason != null) {
+                                problems.add("${row.entry.name}: refused, $reason")
+                            } else {
+                                backup.recordDisabled(row.id)
+                                attemptedChanges.add(row)
+                                val reply = ShizukuOps.disable(row.id)
+                                if (reply.ok && ShizukuOps.isDisabled(row.id)) {
+                                    verifiedInBatch++
+                                    consecutive = 0
+                                } else {
+                                    consecutive++
+                                    val message = if (reply.ok) "disable could not be verified"
+                                        else ShizukuOps.explainFailure(reply.output)
+                                    problems.add("${row.entry.name}: $message")
+                                }
+                            }
+                            val processed = ++attempted
+                            main.post { progress.progress = processed }
+                            if (consecutive >= maxConsecutiveFailures) {
+                                problems.add("Stopped after $consecutive consecutive failures.")
+                                break
+                            }
+                        }
+                    } finally {
+                        if (!ShizukuOps.healthCheck() || !hasHome()) {
+                            val failedRestores = attemptedChanges.asReversed().filterNot { row ->
+                                val restored = ShizukuOps.enable(row.id).ok
+                                if (restored) backup.resolveRecord(row.id)
+                                restored
+                            }
+                            val detail = if (failedRestores.isEmpty()) "Rollback commands completed."
+                                else "Could not confirm rollback for: " +
+                                    failedRestores.joinToString { it.entry.name } + "."
+                            error("The phone failed its health check. $detail " +
+                                "If it is unresponsive, reboot first, then reconnect Shizuku and open Restore apps.")
+                        }
                     }
+                    done += verifiedInBatch
+                    if (consecutive >= maxConsecutiveFailures) break
                 }
-
-                val p = i + 1
-                main.post { progress.progress = p }
-
-                if (p % batchSize == 0 && !ShizukuOps.packageServiceAlive()) {
-                    problems.add("The package service stopped answering — stopping here.")
-                    break
-                }
+            } catch (e: Exception) {
+                problems.add(e.message ?: "The run stopped unexpectedly.")
             }
 
-            val d = done
-            val f = failed
             main.post {
+                changingPackages.set(false)
+                if (isDestroyed || isFinishing) return@post
                 progress.visibility = View.GONE
-                runButton.isEnabled = true
+                refresh()
                 all.forEach { it.selected = false }
+                if (filter == Filter.SELECTED) {
+                    filter = if (done > 0) Filter.DISABLED else Filter.SUGGESTED
+                    syncFilterChips()
+                }
                 scan()
                 val detail = if (problems.isEmpty()) "" else "\n\n" + problems.joinToString("\n")
-                AlertDialog.Builder(this)
-                    .setTitle(if (f == 0) "Done" else "Finished with problems")
-                    .setMessage("Disabled: " + d + "\nFailed: " + f + detail)
+                MaterialAlertDialogBuilder(this)
+                    .setTitle(if (problems.isEmpty()) "Done" else "Finished with problems")
+                    .setMessage("Verified disabled in completed batches: $done\n" +
+                        "Not reached: ${chosen.size - attempted}" + detail)
                     .setPositiveButton("OK", null)
                     .show()
             }
         }
     }
 
+    private fun hasHome(): Boolean = packageManager.queryIntentActivities(
+        Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+        PackageManager.MATCH_DEFAULT_ONLY,
+    ).isNotEmpty()
+
+    private fun beginPackageChange(): Boolean {
+        val message = when {
+            Process.myUserHandle() != UserHandle.getUserHandleForUid(0) ->
+                "Package changes are available from the primary Android user."
+            ShizukuOps.state() != ShizukuOps.State.READY -> "Connect Shizuku first."
+            Shizuku.getUid() != 2000 -> "Start Shizuku with Wireless debugging or ADB."
+            !changingPackages.compareAndSet(false, true) -> "A package change is already running."
+            else -> return true
+        }
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        return false
+    }
+
     // --------------------------------------------------------------- menu ----
 
     override fun onCreateOptionsMenu(menu: android.view.Menu): Boolean {
-        menu.add(0, 1, 0, "Restore all")
-        menu.add(0, 2, 0, "Export backup")
-        menu.add(0, 3, 0, "Export preset")
-        menu.add(0, 4, 0, "Import preset")
-        menu.add(0, 5, 0, "Appearance")
+        menu.add(0, 6, 0, "Search").setIcon(R.drawable.ic_search)
+            .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+        menu.add(0, 1, 1, "Restore apps").setIcon(R.drawable.ic_restore)
+            .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+        menu.add(0, 7, 2, "Device details")
+        menu.add(0, 8, 3, "Refresh apps")
+        menu.add(0, 2, 4, "Export backup")
+        menu.add(0, 4, 5, "Import preset")
+        menu.add(0, 3, 6, "Export preset")
+        menu.add(0, 5, 7, "Appearance")
         return true
     }
 
     override fun onOptionsItemSelected(item: android.view.MenuItem): Boolean {
+        if (item.itemId == 6) {
+            focusSearch()
+            return true
+        }
+        if (!::backup.isInitialized) return false
+        if (changingPackages.get()) {
+            Toast.makeText(this, "Wait for the current package change to finish.", Toast.LENGTH_SHORT).show()
+            return true
+        }
         when (item.itemId) {
-            1 -> confirmRestoreAll()
+            1 -> chooseAppsToRestore()
             2 -> exportBackup()
             3 -> exportPreset()
             4 -> chooseImportSource()
             5 -> chooseTheme()
+            7 -> showDeviceDetails()
+            8 -> {
+                scan()
+                refresh()
+            }
             else -> return super.onOptionsItemSelected(item)
         }
         return true
     }
 
-    private fun confirmRestoreAll() {
+    private fun chooseAppsToRestore() {
+        if (changingPackages.get()) return
         val packages = backup.stillOff()
         if (packages.isEmpty()) {
-            Toast.makeText(this, "Nothing is currently switched off", Toast.LENGTH_SHORT).show()
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Restore apps")
+                .setMessage("Apps you disable here will be available to restore here.")
+                .setPositiveButton("Close", null)
+                .show()
             return
         }
-        AlertDialog.Builder(this)
-            .setTitle("Restore " + packages.size + " app(s)?")
-            .setMessage("Everything this app switched off will be switched back on.")
+        val selected = BooleanArray(packages.size) { true }
+        val labels = packages.map { pkg ->
+            db.packages[pkg]?.name?.let { "$it\n$pkg" } ?: pkg
+        }.toTypedArray()
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle("Restore apps")
+            .setMultiChoiceItems(labels, selected) { di, index, checked ->
+                selected[index] = checked
+                (di as AlertDialog).getButton(AlertDialog.BUTTON_POSITIVE)
+                    .isEnabled = selected.any { it }
+            }
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Continue") { _, _ ->
+                confirmRestore(packages.filterIndexed { index, _ -> selected[index] })
+            }
+            .create()
+        dialog.show()
+    }
+
+    private fun confirmRestore(packages: List<String>) {
+        if (packages.isEmpty() || changingPackages.get()) return
+        MaterialAlertDialogBuilder(this)
+            .setTitle(if (packages.size == 1) "Restore app?" else "Restore ${packages.size} apps?")
+            .setMessage(packages.joinToString("\n") { db.packages[it]?.name ?: it })
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Restore") { _, _ ->
+                if (!beginPackageChange()) return@setPositiveButton
                 thread {
-                    var ok = 0
-                    for (p in packages) {
-                        if (ShizukuOps.enable(p).ok) ok++ else ShizukuOps.installExisting(p)
+                    val problems = mutableListOf<String>()
+                    var restored = 0
+                    try {
+                        val pending = backup.stillOff().toSet()
+                        for (pkg in packages.filter { it in pending }) {
+                            val command = backup.restoreCommand(pkg) ?: continue
+                            val reply = if (command.startsWith("pm enable ")) ShizukuOps.enable(pkg)
+                                else ShizukuOps.installExisting(pkg)
+                            if (reply.ok) {
+                                restored++
+                                backup.resolveRecord(pkg)
+                            } else {
+                                problems.add("$pkg: " + ShizukuOps.explainFailure(reply.output))
+                            }
+                        }
+                    } catch (e: Exception) {
+                        problems.add(e.message ?: "Restore stopped unexpectedly.")
                     }
-                    val n = ok
                     main.post {
-                        backup.clearRecord()
+                        changingPackages.set(false)
+                        if (isDestroyed || isFinishing) return@post
+                        refresh()
                         scan()
-                        Toast.makeText(this, "Restored " + n + " app(s)", Toast.LENGTH_LONG).show()
+                        MaterialAlertDialogBuilder(this)
+                            .setTitle("Restore results")
+                            .setMessage((listOf("Restored $restored of ${packages.size} app(s).") + problems)
+                                .joinToString("\n"))
+                            .setPositiveButton("OK", null)
+                            .show()
                     }
                 }
             }
             .show()
     }
 
+    private fun showPackageDetails(row: Row) {
+        val entry = row.entry
+        val details = listOfNotNull(
+            row.id.takeUnless { it == entry.name },
+            entry.description.takeIf { it.isNotBlank() },
+            entry.ifRemoved.takeIf { it.isNotBlank() }?.let { "If disabled\n$it" },
+            if (entry.safety == "Unrated") null else "Database rating · ${entry.safety}",
+            when {
+                row.unrated -> "This package has no database rating."
+                row.blockedBecause != null -> "Protected · ${row.blockedBecause}"
+                else -> null
+            },
+            if (row.alreadyOff) "Currently disabled" else null,
+        ).joinToString("\n\n")
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(entry.name)
+            .setMessage(details)
+            .setNegativeButton("Close", null)
+            .setNeutralButton("Copy package ID") { _, _ ->
+                getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(android.content.ClipData.newPlainText("Package ID", row.id))
+                if (Build.VERSION.SDK_INT < 33) {
+                    Toast.makeText(this, "Package ID copied", Toast.LENGTH_SHORT).show()
+                }
+            }
+        if (row.alreadyOff && !changingPackages.get() && backup.restoreCommand(row.id) != null) {
+            dialog.setPositiveButton("Restore") { _, _ -> confirmRestore(listOf(row.id)) }
+        }
+        dialog.show()
+    }
+
     private fun chooseTheme() {
         val modes = ThemeMode.values()
         val current = ThemeMode.load(this)
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Appearance")
             .setSingleChoiceItems(
                 modes.map { it.label }.toTypedArray(),
@@ -634,7 +955,7 @@ class MainActivity : AppCompatActivity() {
             val preset = Preset.build(
                 name = Build.MANUFACTURER + "-" + Build.MODEL,
                 packages = packages,
-                description = "Switched off with Clean Your Mobile on " +
+                description = "Switched off with CYM on " +
                     Build.MANUFACTURER + " " + Build.MODEL +
                     ", Android " + Build.VERSION.RELEASE,
                 brand = brand.key,
@@ -654,7 +975,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun chooseImportSource() {
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Import a preset")
             .setItems(arrayOf("From a file", "From the clipboard")) { _, which ->
                 if (which == 0) {
@@ -687,7 +1008,7 @@ class MainActivity : AppCompatActivity() {
      */
     private fun handlePresetText(text: String) {
         when (val outcome = Preset.parse(text)) {
-            is Preset.Outcome.Refused -> AlertDialog.Builder(this)
+            is Preset.Outcome.Refused -> MaterialAlertDialogBuilder(this)
                 .setTitle("Preset refused")
                 .setMessage(
                     outcome.why + "\n\nNothing was imported and nothing on the phone " +
@@ -753,7 +1074,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val selectable = res.ready.map { it.id }.toSet()
-        val builder = AlertDialog.Builder(this)
+        val builder = MaterialAlertDialogBuilder(this)
             .setTitle("Preset: " + preset.name)
             .setMessage(sb.toString())
             .setNegativeButton("Cancel", null)
@@ -769,10 +1090,11 @@ class MainActivity : AppCompatActivity() {
                         ticked++
                     }
                 }
-                // Show them: the default filter would hide most of a preset.
-                filter = Filter.ALL
+                searchInput.setText("")
+                filter = Filter.SELECTED
                 syncFilterChips()
-                applyFilter()
+                header.setExpanded(true)
+                applyFilter(scrollToTop = true)
                 Toast.makeText(
                     this, "Selected " + ticked + " app(s) - review, then switch off",
                     Toast.LENGTH_LONG,
@@ -809,6 +1131,7 @@ class MainActivity : AppCompatActivity() {
             android.graphics.Color.TRANSPARENT
         )
         private val tints = HashMap<Int, android.content.res.ColorStateList>()
+        private val icons = LruCache<String, Drawable>(96)
 
         private fun tint(res: Int): android.content.res.ColorStateList = tints.getOrPut(res) {
             android.content.res.ColorStateList.valueOf(
@@ -820,6 +1143,7 @@ class MainActivity : AppCompatActivity() {
             val card: MaterialCardView = view.findViewById(R.id.card)
             val check: MaterialCheckBox = view.findViewById(R.id.check)
             val name: TextView = view.findViewById(R.id.name)
+            val icon: ImageView = view.findViewById(R.id.packageIcon)
             val pkg: TextView = view.findViewById(R.id.pkg)
             val impact: TextView = view.findViewById(R.id.impact)
             val badges: ChipGroup = view.findViewById(R.id.badges)
@@ -853,9 +1177,9 @@ class MainActivity : AppCompatActivity() {
             chipMinHeight = density * 26f
             chipStartPadding = density * 2f
             chipEndPadding = density * 2f
-            chipStrokeWidth = density * 1f
+            chipStrokeWidth = 0f
             textSize = 11f
-            chipBackgroundColor = transparent
+            chipBackgroundColor = tint(R.color.glass_fill)
         }
 
         /** Re-label an existing badge. No allocation beyond the text itself. */
@@ -868,13 +1192,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         private fun safetyTint(safety: String): Int = when (safety) {
-            "Recommended" -> R.color.cym_accent
+            "Recommended" -> R.color.cym_foreground
             "Advanced" -> R.color.cym_foreground
             else -> R.color.cym_warning
         }
 
         private fun priorityTint(p: Priority): Int = when (p) {
-            Priority.HIGH -> R.color.cym_accent
+            Priority.HIGH -> R.color.cym_muted_foreground
             Priority.MEDIUM -> R.color.cym_muted_foreground
             Priority.LOW -> R.color.cym_muted_foreground
         }
@@ -883,56 +1207,61 @@ class MainActivity : AppCompatActivity() {
             val row = shown[position]
             holder.name.text = row.entry.name
             holder.pkg.text = row.id
+            holder.pkg.visibility = if (row.entry.name == row.id) View.GONE else View.VISIBLE
+            holder.icon.setImageDrawable(icons.get(row.id) ?: loadIcon(row.id))
 
-            setBadge(holder.safetyChip, row.entry.safety, safetyTint(row.entry.safety))
+            val status = when {
+                row.alreadyOff -> "Disabled"
+                row.unrated -> "Unrated"
+                !row.actionable -> "Protected"
+                else -> row.entry.safety
+            }
+            val statusColor = if (row.actionable) safetyTint(row.entry.safety)
+                else R.color.cym_muted_foreground
+            setBadge(holder.safetyChip, status, statusColor)
             if (row.actionable) {
                 setBadge(holder.priorityChip, row.priority.label, priorityTint(row.priority))
             } else {
                 holder.priorityChip.visibility = View.GONE
             }
 
-            when {
-                row.alreadyOff -> {
-                    holder.impact.text = "Already switched off."
-                    holder.check.isChecked = false
-                    holder.card.isEnabled = false
-                    holder.card.alpha = 0.5f
-                    holder.card.setOnClickListener(null)
-                }
-                row.unrated -> {
-                    // Honest wording: this one is not protected, it is simply
-                    // not rated. Saying "Protected" here would be a lie.
-                    holder.impact.text =
-                        "Not in the database - unrated. Nothing is known about what " +
-                            "removing it would cost, so it is not offered. Report it " +
-                            "and it can be rated."
-                    holder.check.isChecked = false
-                    holder.card.isEnabled = false
-                    holder.card.alpha = 0.5f
-                    holder.card.setOnClickListener(null)
-                }
-                !row.actionable -> {
-                    // Shown, never offered. The user should know it was seen.
-                    holder.impact.text = "Protected: " + row.blockedBecause
-                    holder.check.isChecked = false
-                    holder.card.isEnabled = false
-                    holder.card.alpha = 0.5f
-                    holder.card.setOnClickListener(null)
-                }
-                else -> {
-                    holder.impact.text = "If removed: " + row.entry.ifRemoved
-                    holder.check.isChecked = row.selected
-                    holder.card.isEnabled = true
-                    holder.card.alpha = 1f
-                    holder.card.isChecked = row.selected
-                    holder.card.setOnClickListener {
-                        row.selected = !row.selected
-                        holder.check.isChecked = row.selected
-                        holder.card.isChecked = row.selected
-                        updateActionBar()
-                    }
-                }
+            holder.impact.text = when {
+                row.actionable -> "If disabled: " + row.entry.ifRemoved
+                row.alreadyOff && row.entry.description.isNotBlank() -> row.entry.description
+                row.unrated -> "No database rating for this package."
+                row.blockedBecause != null -> row.blockedBecause
+                else -> ""
             }
+            holder.impact.visibility = if (holder.impact.text.isEmpty()) View.GONE else View.VISIBLE
+            holder.card.setOnClickListener { showPackageDetails(row) }
+            holder.check.visibility = if (row.actionable) View.VISIBLE else View.GONE
+            holder.check.contentDescription = getString(R.string.select_package, row.entry.name)
+            holder.check.isChecked = row.selected
+            showSelection(holder, row)
+            holder.check.setOnClickListener {
+                if (changingPackages.get()) {
+                    holder.check.isChecked = row.selected
+                    return@setOnClickListener
+                }
+                row.selected = holder.check.isChecked
+                showSelection(holder, row)
+                if (filter == Filter.SELECTED) applyFilter() else updateActionBar()
+            }
+        }
+
+        private fun loadIcon(pkg: String): Drawable {
+            val icon = try {
+                packageManager.getApplicationIcon(pkg)
+            } catch (_: PackageManager.NameNotFoundException) {
+                packageManager.defaultActivityIcon
+            }
+            icons.put(pkg, icon)
+            return icon
+        }
+
+        private fun showSelection(holder: Holder, row: Row) {
+            holder.card.strokeWidth = if (row.selected) (density * 1f).toInt() else 0
+            holder.card.strokeColor = tint(if (row.selected) R.color.cym_accent else R.color.cym_border).defaultColor
         }
     }
 }

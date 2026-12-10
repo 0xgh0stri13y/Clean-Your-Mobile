@@ -15,7 +15,7 @@ import androidx.appcompat.app.AppCompatDelegate
 enum class ThemeMode(val label: String, val delegateMode: Int) {
     SYSTEM("Follow system", AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM),
     LIGHT("Light", AppCompatDelegate.MODE_NIGHT_NO),
-    DARK("Dark (OLED black)", AppCompatDelegate.MODE_NIGHT_YES),
+    DARK("Dark", AppCompatDelegate.MODE_NIGHT_YES),
     ;
 
     companion object {
@@ -24,8 +24,8 @@ enum class ThemeMode(val label: String, val delegateMode: Int) {
 
         fun load(context: Context): ThemeMode {
             val name = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY, DARK.name)
-            return values().firstOrNull { it.name == name } ?: DARK
+                .getString(KEY, SYSTEM.name)
+            return values().firstOrNull { it.name == name } ?: SYSTEM
         }
 
         fun save(context: Context, mode: ThemeMode) {

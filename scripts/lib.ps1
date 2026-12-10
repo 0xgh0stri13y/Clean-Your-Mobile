@@ -152,8 +152,7 @@ function Test-DeviceHealth {
     $probe = (Invoke-Shell "echo cym_alive").Trim()
     if ($probe -ne "cym_alive") { return $false }
     $pkg = Invoke-Shell "cmd package list packages android"
-    if (-not $pkg) { return $false }
-    return $true
+    return (($pkg -split "\n") -ccontains "package:android")
 }
 
 # -------------------------------------------------------------- sessions ----
@@ -259,12 +258,17 @@ function Test-Essential([string]$PackageId) {
 # The trailing group covers build-time infrastructure rather than apps: runtime
 # resource overlays, framework resources, GPU drivers and graphics layers.
 # Removing one of those can cost you the display.
-$script:ProtectedPattern = '(^android$|^oplus$|systemui|^com\.android\.settings|telecom|telephony|dialer|incallui|\.mms|messaging|inputmethod|latin|keyboard|^com\.android\.vending$|^com\.google\.android\.gms|^com\.google\.android\.gsf|setupwizard|provision|keystore|keychain|permissioncontroller|packageinstaller|networkstack|\.wifi|bluetooth|^com\.android\.camera|launcher|\.home$|overlay|\.rro\.|_rro$|frameworkres|gpudrivers|vulkan|\.resources$|^android\.auto_generated)'
+$script:ProtectedPattern = '(^android$|^oplus$|systemui|^com\.android\.settings|telecom|telephony|dialer|incallui|\.mms|messaging|cellbroadcast|^com\.android\.stk\.|^com\.android\.stk$|inputmethod|latin|keyboard|^com\.android\.vending$|^com\.google\.android\.gms|^com\.google\.android\.gsf|setupwizard|provision|keystore|keychain|permissioncontroller|packageinstaller|networkstack|\.wifi|bluetooth|^com\.android\.camera|launcher|\.home$|overlay|\.rro\.|_rro$|frameworkres|gpudrivers|vulkan|\.resources$|^android\.auto_generated)'
 
 function Get-BlockReason([string]$PackageId) {
     if (Test-Essential $PackageId) { return "on the never-touch list" }
     if ($PackageId -match $script:ProtectedPattern -and $env:CYM_ALLOW_PROTECTED -ne "1") {
         return "name matches a protected category"
+    }
+    $homeResult = (Invoke-Shell "cmd package resolve-activity --user 0 --brief -a android.intent.action.MAIN -c android.intent.category.HOME").Trim() -split "`n"
+    $ime = (Invoke-Shell "settings --user 0 get secure default_input_method").Trim()
+    if ($PackageId -ceq ($homeResult[-1] -split '/', 2)[0] -or $PackageId -ceq ($ime -split '/', 2)[0]) {
+        return "active launcher or keyboard"
     }
     return $null
 }

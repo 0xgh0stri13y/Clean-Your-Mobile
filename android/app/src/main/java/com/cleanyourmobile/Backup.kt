@@ -6,6 +6,7 @@ import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -19,8 +20,7 @@ import java.util.Locale
  *
  *   snapshot_before.json  what the phone looked like - every package, which
  *                         ones were already disabled, and which build it was
- *   restore_record.txt    one undo line per package, appended the moment that
- *                         package comes off
+ *   restore_record.txt    undo commands persisted before each package change
  *
  * AGENTS.md rule 4: the record exists before the first change, not after the
  * last one, so a run that dies halfway still leaves something that works.
@@ -79,23 +79,45 @@ class Backup(private val context: Context) {
         recordFile.appendText("# session " + iso(Date()) + System.lineSeparator())
     }
 
-    /** One undo line, written the moment the package comes off. */
+    /** Persist the undo before the command can change the phone. */
     fun recordDisabled(pkg: String) {
-        recordFile.appendText("pm enable --user 0 " + pkg + System.lineSeparator())
+        appendRecord("pm enable --user 0 $pkg")
+    }
+
+    fun resolveRecord(pkg: String) {
+        appendRecord("# resolved $pkg")
+    }
+
+    private fun appendRecord(line: String) {
+        FileOutputStream(recordFile, true).use {
+            it.write((line + nl).toByteArray(Charsets.UTF_8))
+            it.fd.sync()
+        }
     }
 
     fun recordUninstalled(pkg: String) {
         recordFile.appendText("cmd package install-existing " + pkg + System.lineSeparator())
     }
 
-    /** Every package this app has switched off, newest session last. */
-    fun recordedPackages(): List<String> {
-        if (!recordFile.exists()) return emptyList()
-        return recordFile.readLines()
-            .filter { it.startsWith("pm enable") || it.startsWith("cmd package") }
-            .mapNotNull { it.trim().split(" ").lastOrNull() }
-            .distinct()
+    private fun restoreCommands(): Map<String, String> {
+        if (!recordFile.exists()) return emptyMap()
+        val commands = linkedMapOf<String, String>()
+        for (line in recordFile.readLines()) {
+            val command = line.trim()
+            val pkg = command.substringAfterLast(' ')
+            if ((command == "pm enable --user 0 $pkg" ||
+                    command == "cmd package install-existing $pkg") &&
+                Regex("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+").matches(pkg)
+            ) {
+                commands[pkg] = command
+            } else if (command == "# resolved $pkg") {
+                commands.remove(pkg)
+            }
+        }
+        return commands
     }
+
+    fun restoreCommand(pkg: String): String? = restoreCommands()[pkg]
 
     /**
      * Of the recorded packages, the ones that are genuinely still switched off.
@@ -105,9 +127,11 @@ class Backup(private val context: Context) {
      * is actually off - which in a backup file is the kind of wrong that makes
      * someone distrust the whole thing.
      */
-    fun stillOff(): List<String> {
+    fun stillOff(): List<String> = stillOff(restoreCommands())
+
+    private fun stillOff(commands: Map<String, String>): List<String> {
         val pm = context.packageManager
-        return recordedPackages().filter { pkg ->
+        return commands.keys.filter { pkg ->
             try {
                 !pm.getApplicationInfo(pkg, 0).enabled
             } catch (e: PackageManager.NameNotFoundException) {
@@ -115,10 +139,6 @@ class Backup(private val context: Context) {
                 true
             }
         }
-    }
-
-    fun clearRecord() {
-        if (recordFile.exists()) recordFile.delete()
     }
 
     /**
@@ -137,8 +157,9 @@ class Backup(private val context: Context) {
             .append(" / API ").append(Build.VERSION.SDK_INT).append(nl)
         sb.append("Build   : ").append(Build.DISPLAY).append(nl).append(nl)
 
-        val off = stillOff()
-        val restored = recordedPackages() - off.toSet()
+        val commands = restoreCommands()
+        val off = stillOff(commands)
+        val restored = commands.keys - off.toSet()
 
         sb.append("Currently switched off by this app (").append(off.size).append("):").append(nl)
         if (off.isEmpty()) sb.append("  (none)").append(nl)
@@ -155,10 +176,10 @@ class Backup(private val context: Context) {
         if (off.isNotEmpty()) {
             sb.append("To undo from a computer over ADB:").append(nl)
             for (p in off) {
-                sb.append("adb shell pm enable --user 0 ").append(p).append(nl)
+                sb.append("adb shell ").append(commands.getValue(p)).append(nl)
             }
             sb.append(nl)
-            sb.append("Or in this app: Restore all.").append(nl)
+            sb.append("Or in this app: Restore apps.").append(nl)
         }
 
         if (snapshotFile.exists()) {

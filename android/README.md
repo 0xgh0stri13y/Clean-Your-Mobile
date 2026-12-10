@@ -1,4 +1,8 @@
-# CleanYourMobile — Android app
+# CYM — Android app
+
+The v0.3.0 release adds the CYM name and icon, a glass interface with light and
+dark themes, animated controls, app search and sorting, and individual restore
+selection. Download the signed APK from the repository's GitHub Releases.
 
 A Shizuku-based front end for the Clean Your Mobile database, in `android/`
 of the [main repository](https://github.com/0xgh0stri13y/Clean-Your-Mobile).

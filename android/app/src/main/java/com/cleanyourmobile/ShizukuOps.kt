@@ -68,8 +68,7 @@ object ShizukuOps {
             // into "no reply". Read both streams.
             val out = BufferedReader(InputStreamReader(process.inputStream)).use { it.readText() }
             val err = BufferedReader(InputStreamReader(process.errorStream)).use { it.readText() }
-            process.waitFor()
-            Reply(ok = true, output = (out + System.lineSeparator() + err).trim())
+            Reply(ok = process.waitFor() == 0, output = (out + System.lineSeparator() + err).trim())
         } catch (t: Throwable) {
             Reply(ok = false, output = "could not run command: " + t.message)
         }
@@ -78,31 +77,39 @@ object ShizukuOps {
     /** pm disable-user --user 0 - removes nothing, fully reversible. */
     fun disable(pkg: String): Reply {
         val r = exec("pm", "disable-user", "--user", "0", pkg)
-        return r.copy(ok = r.output.contains("new state: disabled-user"))
+        return r.copy(ok = r.ok && r.output.endsWith("new state: disabled-user"))
     }
 
     /** pm uninstall -k --user 0 - keeps app data, keeps the system copy. */
     fun uninstall(pkg: String): Reply {
         val r = exec("pm", "uninstall", "-k", "--user", "0", pkg)
-        return r.copy(ok = r.output.contains("Success"))
+        return r.copy(ok = r.ok && r.output == "Success")
     }
 
     fun enable(pkg: String): Reply {
         val r = exec("pm", "enable", "--user", "0", pkg)
-        return r.copy(ok = r.output.contains("new state: enabled"))
+        return r.copy(ok = r.ok && r.output.endsWith("new state: enabled"))
     }
 
     fun installExisting(pkg: String): Reply {
-        val r = exec("cmd", "package", "install-existing", pkg)
+        val r = exec("cmd", "package", "install-existing", "--user", "0", pkg)
         return r.copy(
-            ok = r.output.contains("installed for user") || r.output.contains("Success")
+            ok = r.ok && (r.output.contains("installed for user") || r.output == "Success")
         )
     }
 
-    /** The health check: the package service must still answer. */
-    fun packageServiceAlive(): Boolean =
-        exec("cmd", "package", "list", "packages", "android")
-            .output.contains("package:android")
+    fun isDisabled(pkg: String): Boolean {
+        val reply = exec("pm", "list", "packages", "-d", "--user", "0", pkg)
+        return reply.ok && reply.output.lineSequence().any { it.trim() == "package:$pkg" }
+    }
+
+    fun healthCheck(): Boolean {
+        val home = exec("input", "keyevent", "KEYCODE_HOME")
+        val shell = exec("echo", "cym_alive")
+        val packages = exec("cmd", "package", "list", "packages", "android")
+        return home.ok && shell.ok && shell.output == "cym_alive" && packages.ok &&
+            packages.output.lineSequence().any { it.trim() == "package:android" }
+    }
 
     /**
      * Turn a pm error into something a person can act on. Kept in step with

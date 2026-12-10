@@ -1,4 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">CleanYourMobile</string>
+    <string name="app_name">CYM</string>
+    <string name="your_device">Your device.</string>
+    <string name="system_apps">System apps</string>
+    <string name="connect">Connect</string>
+    <string name="search_apps_hint">Search apps or package names</string>
+    <string name="sort">Sort</string>
+    <string name="clear_selection">Clear</string>
+    <string name="review_selection_label">Review selection</string>
+    <plurals name="apps_shown">
+        <item quantity="one">%d app shown</item>
+        <item quantity="other">%d apps shown</item>
+    </plurals>
+    <string name="review_selection">Review %d selected</string>
+    <string name="select_package">Select %1$s</string>
 </resources>

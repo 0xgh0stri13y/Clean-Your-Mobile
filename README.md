@@ -73,6 +73,11 @@ There are three ways to use this, in order of how much you have to set up.
 
 ## The Android app
 
+**CYM v0.3.0** brings a redesigned glass interface, light and dark themes,
+animated controls, app details, selection review, and individual restore.
+[Download the signed CYM APK](https://github.com/0xgh0stri13y/Clean-Your-Mobile/releases/latest).
+The screenshots below show the earlier v0.2.0 interface.
+
 [`CleanYourMobile.apk`](CleanYourMobile.apk) runs the same database and guard on the phone itself,
 with no computer involved once [Shizuku](https://shizuku.rikka.app/) is started. The source is in
 [`android/`](android/).
@@ -80,7 +85,7 @@ with no computer involved once [Shizuku](https://shizuku.rikka.app/) is started.
 | | |
 |---|---|
 | ![The app in dark mode: true black background, gold accent, packages listed with what each removal costs](docs/app/app-dark.png) | ![The same list in light mode](docs/app/app-light.png) |
-| *Dark, true OLED black* | *Light* |
+| *Bundled APK in dark mode* | *Bundled APK in light mode* |
 
 **It is a reference implementation, not a product.** It exists to show that the database and the
 guard port cleanly to Android. For everyday use on a phone,
@@ -98,20 +103,20 @@ users; the honest comparison is in [the FAQ](#how-does-this-compare-to-canta-and
 
 The app needs Android 8.0 (API 26) or newer; starting Shizuku without a computer needs Android 11.
 
-### What it does
+### What the current source build does
 
 | | |
 |---|---|
 | **Reads the same database** | `database/` is copied in at build time, so a fresh build always carries the current copy. The published APK carries the database as it was at its release. |
-| **Detects the brand** | The same scoring as `tools/cym.py`, including the alias bonus that catches "Redmi" and "iQOO" reporting themselves as something other than their maker. The brand's notes appear at the top of the screen. |
-| **Shows what you lose** | Every row carries its `if_removed` line, which is the field this whole project exists for. |
-| **Sorts by impact** | Advertising and telemetry first, manufacturer features last. A separate axis from the safety rating: a preinstalled compass and a lock-screen ad carousel are both "Recommended", but only one is doing you harm. |
+| **Detects the brand** | Uses the same scoring as `tools/cym.py`, including aliases such as Redmi and iQOO. Tap the device card or open **Device details** to see the model, package counts, and brand notes. |
+| **Shows what you lose** | Tap an app to see its full description, the effect of disabling it, and the database rating. Use the checkbox to select it, then **Review** to inspect the whole selection before disabling anything. |
+| **Finds apps quickly** | Search by name or package ID. Sort by impact, app name, or package name, and filter for disabled, protected, unrated, or selected apps. |
 | **Refuses what it must** | The same checks as the scripts: the never-touch list, an Unsafe rating, the protected-name pattern, the launcher and keyboard in use, and system apps only. On a OnePlus 10 Pro it holds back 112 packages. |
 | **Backs up first** | Before the very first change it saves every installed package, which ones were already off, and the build. A restore record is written before the first package comes off, and the undo commands can be exported as a text file. |
-| **Disables, never deletes** | `pm disable-user --user 0`. **Restore all** switches everything back on. |
+| **Restores individual apps** | Use **Restore apps** to pick from the packages disabled by Clean Your Mobile. A recorded package can also be restored from its details screen. |
 | **Shows what it cannot rate** | A package the database has no entry for is listed under **Unrated** rather than quietly left out. It is shown and never offered: an unrated package is evidence for a human, not a verdict. |
 | **Presets** | **Export preset** saves what you actually switched off as a portable JSON profile; **Import preset** reads one from a file or the clipboard, re-checks every package against the database and the guard, and then only ticks the boxes. Nothing is applied by an import. The format is the same one [`tools/preset.py`](tools/preset.py) reads, so a profile moves between a phone and a computer either way. |
-| **Light or dark** | Chosen under **Appearance**: follow the system, light, or true `#000000` OLED dark, the default. Every text colour passes the 4.5:1 contrast requirement against its background. |
+| **Light or dark** | Follow the system by default, or pick Light or Dark under **Appearance**. |
 
 ### What is verified, and what is not
 

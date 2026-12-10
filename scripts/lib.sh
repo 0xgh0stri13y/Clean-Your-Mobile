@@ -153,7 +153,8 @@ health_check() {
     local probe
     probe="$(sh_ echo cym_alive | tr -d '\r\n')"
     [ "$probe" = "cym_alive" ] || return 1
-    sh_ cmd package list packages android >/dev/null 2>&1 || return 1
+    probe="$(sh_ cmd package list packages android | tr -d '\r')" || return 1
+    grep -qxF 'package:android' <<< "$probe" || return 1
     return 0
 }
 
@@ -260,7 +261,7 @@ is_essential() {
 # com.oplus.gpudrivers.sm8450.api31, android.frameworkres.overlay and so on).
 # None is an app anyone installed, and removing one can cost you the display.
 # `oplus` is the ColorOS framework resources package, the OEM twin of `android`.
-PROTECTED_PATTERNS='(^android$|^oplus$|systemui|^com\.android\.settings|telecom|telephony|dialer|incallui|\.mms|messaging|inputmethod|latin|keyboard|^com\.android\.vending$|^com\.google\.android\.gms|^com\.google\.android\.gsf|setupwizard|provision|keystore|keychain|permissioncontroller|packageinstaller|networkstack|\.wifi|bluetooth|^com\.android\.camera|launcher|\.home$|overlay|\.rro\.|_rro$|frameworkres|gpudrivers|vulkan|\.resources$|^android\.auto_generated)'
+PROTECTED_PATTERNS='(^android$|^oplus$|systemui|^com\.android\.settings|telecom|telephony|dialer|incallui|\.mms|messaging|cellbroadcast|^com\.android\.stk\.|^com\.android\.stk$|inputmethod|latin|keyboard|^com\.android\.vending$|^com\.google\.android\.gms|^com\.google\.android\.gsf|setupwizard|provision|keystore|keychain|permissioncontroller|packageinstaller|networkstack|\.wifi|bluetooth|^com\.android\.camera|launcher|\.home$|overlay|\.rro\.|_rro$|frameworkres|gpudrivers|vulkan|\.resources$|^android\.auto_generated)'
 
 is_protected_by_pattern() {
     printf '%s' "$1" | grep -qE "$PROTECTED_PATTERNS"
@@ -274,6 +275,12 @@ block_reason() {
     fi
     if is_protected_by_pattern "$pkg" && [ "${CYM_ALLOW_PROTECTED:-0}" != "1" ]; then
         printf 'name matches a protected category\n'; return 1
+    fi
+    local home ime
+    home="$(sh_ "cmd package resolve-activity --user 0 --brief -a android.intent.action.MAIN -c android.intent.category.HOME" | tr -d '\r' | tail -n 1)"
+    ime="$(sh_ "settings --user 0 get secure default_input_method" | tr -d '\r\n')"
+    if [ "$pkg" = "${home%%/*}" ] || [ "$pkg" = "${ime%%/*}" ]; then
+        printf 'active launcher or keyboard\n'; return 1
     fi
     return 0
 }

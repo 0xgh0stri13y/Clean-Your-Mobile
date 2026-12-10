@@ -56,11 +56,11 @@ if ($wanted.Count -eq 0) { Stop-Cym "No package names in $Plan" }
 Write-Host ""
 Write-Step "Checking the plan against the never-touch list"
 $installed = New-Object 'System.Collections.Generic.HashSet[string]'
-foreach ($p in (Get-CymPackages)) { [void]$installed.Add($p) }
+foreach ($p in (Get-CymPackages "--user 0")) { [void]$installed.Add($p) }
 # System apps only: anything else has no system copy, so `pm uninstall -k
 # --user 0` would delete it and `install-existing` could not bring it back.
 $system = New-Object 'System.Collections.Generic.HashSet[string]'
-foreach ($p in (Get-CymPackages "-s")) { [void]$system.Add($p) }
+foreach ($p in (Get-CymPackages "-s --user 0")) { [void]$system.Add($p) }
 if ($system.Count -eq 0) { Stop-Cym "The phone returned no system package list - refusing to continue." }
 
 $queue   = New-Object System.Collections.ArrayList
@@ -111,12 +111,20 @@ if ($queue.Count -eq 0) {
 }
 
 if ((Get-HomeResolverCount) -lt 1) {
-    Write-Warn "Could not confirm a launcher answers HOME. Proceeding carefully."
+    if (-not $DryRun) { throw "No launcher answers HOME. Refusing to change packages." }
+    Write-Warn "No launcher answers HOME. A live run would stop here."
 }
 
 # -------------------------------------------------------------- session ------
 $sessionDir = Resume-OrNewSession
-Initialize-Session $sessionDir
+if (-not $DryRun) {
+    $serialFile = Join-Path $sessionDir "device.serial"
+    if ((Test-Path -LiteralPath $serialFile) -and
+        (Get-Content -LiteralPath $serialFile -Raw).Trim() -cne $script:AndroidSerial) {
+        Stop-Cym "This session belongs to a different device."
+    }
+    Initialize-Session $sessionDir
+}
 $logFile     = Join-Path $sessionDir "debloat.log"
 $removedFile = Join-Path $sessionDir "removed_packages.txt"
 $failedFile  = Join-Path $sessionDir "failed_packages.txt"
@@ -153,36 +161,37 @@ if (-not $DryRun) {
     $shHeader = @"
 #!/usr/bin/env bash
 # Clean Your Mobile - restore script (generated)
-# Device: $($script:Device.Brand) $($script:Device.Model), Android $($script:Device.Android)
 # Generated: $stamp
 set -uo pipefail
 ADB="`${ADB_BINARY:-adb}"
 run() { if [ -n "`${ANDROID_SERIAL:-}" ]; then "`$ADB" -s "`$ANDROID_SERIAL" "`$@"; else "`$ADB" "`$@"; fi; }
 fail=0
-echo "Restoring packages removed from $($script:Device.Brand) $($script:Device.Model)..."
 
 "@
-    Set-Content -Path $restoreSh -Value $shHeader -Encoding utf8 -NoNewline
+    if (-not (Test-Path -LiteralPath $restoreSh)) {
+        [IO.File]::WriteAllText($restoreSh, $shHeader.Replace("`r", "") + "`n")
+    }
     $psHeader = @"
 # Clean Your Mobile - restore script (generated)
-# Device: $($script:Device.Brand) $($script:Device.Model), Android $($script:Device.Android)
 # Generated: $stamp
 `$ErrorActionPreference = "Continue"
 if (`$env:ADB_BINARY) { `$adb = `$env:ADB_BINARY } else { `$adb = "adb" }
 `$fail = 0
 
 "@
-    Set-Content -Path $restorePs -Value $psHeader -Encoding utf8 -NoNewline
+    if (-not (Test-Path -LiteralPath $restorePs)) {
+        Set-Content -LiteralPath $restorePs -Value $psHeader -Encoding ascii -ErrorAction Stop
+    }
     Write-Log "SESSION start method=$method queue=$($queue.Count) plan=$Plan"
 }
 
 function Add-RestoreLine([string]$Pkg) {
     if ($method -eq "disable") {
-        Add-Content $restoreSh "echo `"  $Pkg`"; run shell pm enable --user 0 $Pkg >/dev/null || fail=`$((fail+1))" -Encoding utf8
-        Add-Content $restorePs "Write-Host `"  $Pkg`"; & `$adb shell pm enable --user 0 $Pkg | Out-Null; if (`$LASTEXITCODE -ne 0) { `$fail++ }" -Encoding utf8
+        [IO.File]::AppendAllText($restoreSh, "echo `"  $Pkg`"; run shell pm enable --user 0 $Pkg >/dev/null || fail=`$((fail+1))`n")
+        Add-Content -LiteralPath $restorePs "Write-Host `"  $Pkg`"; & `$adb shell pm enable --user 0 $Pkg | Out-Null; if (`$LASTEXITCODE -ne 0) { `$fail++ }" -Encoding ascii -ErrorAction Stop
     } else {
-        Add-Content $restoreSh "echo `"  $Pkg`"; run shell cmd package install-existing $Pkg >/dev/null || fail=`$((fail+1))" -Encoding utf8
-        Add-Content $restorePs "Write-Host `"  $Pkg`"; & `$adb shell cmd package install-existing $Pkg | Out-Null; if (`$LASTEXITCODE -ne 0) { `$fail++ }" -Encoding utf8
+        [IO.File]::AppendAllText($restoreSh, "echo `"  $Pkg`"; run shell cmd package install-existing $Pkg >/dev/null || fail=`$((fail+1))`n")
+        Add-Content -LiteralPath $restorePs "Write-Host `"  $Pkg`"; & `$adb shell cmd package install-existing $Pkg | Out-Null; if (`$LASTEXITCODE -ne 0) { `$fail++ }" -Encoding ascii -ErrorAction Stop
     }
 }
 
@@ -242,7 +251,7 @@ function Remove-OnePackage([string]$Pkg) {
         return [pscustomobject]@{ Ok = $false; Reply = (Get-FailureExplanation $reply); Raw = $reply }
     }
     $reply = (Invoke-Shell "pm uninstall -k --user 0 $Pkg 2>&1").Trim()
-    if ($reply -match "Success") {
+    if ($reply -ceq "Success") {
         return [pscustomobject]@{ Ok = $true; Reply = $reply; Raw = $reply }
     }
     return [pscustomobject]@{ Ok = $false; Reply = (Get-FailureExplanation $reply); Raw = $reply }
@@ -250,9 +259,10 @@ function Remove-OnePackage([string]$Pkg) {
 
 function Test-PackageGone([string]$Pkg) {
     if ($method -eq "disable") {
-        return ((Get-CymPackages "-d") -contains $Pkg)
+        return ((Get-CymPackages "-d --user 0") -ccontains $Pkg)
     }
-    return (-not ((Get-CymPackages "--user 0") -contains $Pkg))
+    $installed = Get-CymPackages "--user 0"
+    return (($installed -ccontains "android") -and ($installed -cnotcontains $Pkg))
 }
 
 $total = $queue.Count
@@ -263,6 +273,7 @@ for ($i = 0; $i -lt $total; $i++) {
     $pkg = $queue[$i]
 
     if ($i % $BatchSize -eq 0) {
+        $batchChanged = @()
         Write-Host ""
         Write-Step ("Batch {0} of {1}" -f ([math]::Floor($i / $BatchSize) + 1), $totalBatches)
     }
@@ -275,8 +286,15 @@ for ($i = 0; $i -lt $total; $i++) {
         continue
     }
 
-    $result = Remove-OnePackage $pkg
-    if ($result.Ok) {
+    $reason = Get-BlockReason $pkg
+    $result = if (-not $reason) { Remove-OnePackage $pkg }
+    if ($reason) {
+        Write-Host "refused $reason" -ForegroundColor Yellow
+        Write-Log "REFUSED $pkg explanation=$reason"
+        $failed++
+    } elseif ($result.Ok) {
+        $batchChanged += $pkg
+        Add-RestoreLine $pkg
         if (Test-PackageGone $pkg) {
             Write-Host "ok" -ForegroundColor Green
             Write-Log "REMOVED $pkg"
@@ -285,7 +303,6 @@ for ($i = 0; $i -lt $total; $i++) {
             Write-Log "UNVERIFIED $pkg reply=$($result.Reply)"
         }
         Add-Content $removedFile $pkg -Encoding utf8
-        Add-RestoreLine $pkg
         $done++
         $consecutive = 0
     } else {
@@ -303,13 +320,12 @@ for ($i = 0; $i -lt $total; $i++) {
             Write-Host " Common causes: the package is protected by the ROM, a work"
             Write-Host " profile owns it, or the ADB connection dropped."
             $aborted = $true
-            break
         }
     }
 
-    if ((($i + 1) % $BatchSize -eq 0) -or ($i -eq $total - 1)) {
+    if ((($i + 1) % $BatchSize -eq 0) -or ($i -eq $total - 1) -or $aborted) {
         Write-Host "  health check " -ForegroundColor DarkGray -NoNewline
-        if (Test-DeviceHealth) {
+        if ((Test-DeviceHealth) -and (Get-HomeResolverCount) -gt 0) {
             Write-Host "phone responsive" -ForegroundColor Green
             Write-Log "HEALTH ok after $($i + 1)"
         } else {
@@ -319,9 +335,7 @@ for ($i = 0; $i -lt $total; $i++) {
             Write-Log "HEALTH failed after $($i + 1)"
             Write-Host ""
             Write-Host " Attempting to restore this batch..."
-            $batchStart = $i - ($i % $BatchSize)
-            for ($j = $batchStart; $j -le $i; $j++) {
-                $p = $queue[$j]
+            foreach ($p in $batchChanged) {
                 Write-Host ("    {0} ... " -f $p) -NoNewline
                 if ($method -eq "disable") {
                     Invoke-Shell "pm enable --user 0 $p" | Out-Null
@@ -337,10 +351,11 @@ for ($i = 0; $i -lt $total; $i++) {
             break
         }
     }
+    if ($aborted) { break }
 }
 
 if (-not $DryRun) {
-    Add-Content $restoreSh @"
+    $shFooter = @"
 
 echo ""
 if [ "`$fail" -eq 0 ]; then
@@ -349,7 +364,8 @@ else
     echo "`$fail package(s) would not restore."
     echo "Try again after a reboot; a factory reset brings back every system package."
 fi
-"@ -Encoding utf8
+"@
+    [IO.File]::AppendAllText($restoreSh, $shFooter.Replace("`r", "") + "`n")
     Add-Content $restorePs @"
 
 Write-Host ""
@@ -359,7 +375,8 @@ else { Write-Host "`$fail package(s) would not restore. Try again after a reboot
 
     if ((Get-HomeResolverCount) -lt 1) {
         Write-Host ""
-        Write-Fail "Nothing answers HOME any more. Run the restore script now:"
+        Write-Fail "Nothing answers HOME. Run the recorded restore script:"
+        $aborted = $true
         Write-Host "   powershell -ExecutionPolicy Bypass -File `"$restorePs`""
     }
 }

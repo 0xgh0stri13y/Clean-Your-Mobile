@@ -77,10 +77,10 @@ done < "$PLAN"
 #   3. actually installed right now  -> skipped, nothing to do
 #   4. a system app                  -> left alone otherwise, see below
 step "Checking the plan against the never-touch list"
-INSTALLED="$(sh_ "pm list packages" | sed 's/^package://' | sort)"
+INSTALLED="$(sh_ "pm list packages --user 0" | tr -d '\r' | sed 's/^package://' | sort)"
 # System apps only: anything else has no system copy, so `pm uninstall -k
 # --user 0` would delete it and `install-existing` could not bring it back.
-SYSTEM="$(sh_ "pm list packages -s" | sed 's/^package://' | sort)"
+SYSTEM="$(sh_ "pm list packages -s --user 0" | tr -d '\r' | sed 's/^package://' | sort)"
 [ -z "$SYSTEM" ] && die "The phone returned no system package list - refusing to continue."
 
 declare -a QUEUE=() REFUSED=() ABSENT=() REGULAR=()
@@ -130,12 +130,19 @@ fi
 # A launcher must still answer HOME afterwards, or the phone boots to nothing.
 HOME_COUNT="$(home_resolver_count)"
 if [ "${HOME_COUNT:-0}" -lt 1 ]; then
-    warn "Could not confirm a launcher answers HOME. Proceeding carefully."
+    [ "$DRY_RUN" = 1 ] || die "No launcher answers HOME. Refusing to change packages."
+    warn "No launcher answers HOME. A live run would stop here."
 fi
 
 # ------------------------------------------------------------- session -------
 SESSION="$(resume_or_new_session)"
-init_session "$SESSION"
+if [ "$DRY_RUN" = 0 ]; then
+    if [ -f "$SESSION/device.serial" ] &&
+        [ "$(sed $'1s/^\xef\xbb\xbf//;s/\r$//' "$SESSION/device.serial")" != "$ANDROID_SERIAL" ]; then
+        die "This session belongs to a different device."
+    fi
+    init_session "$SESSION" || die "Could not initialize the backup session."
+fi
 LOG="$SESSION/debloat.log"
 REMOVED_FILE="$SESSION/removed_packages.txt"
 FAILED_FILE="$SESSION/failed_packages.txt"
@@ -159,7 +166,8 @@ hr
 # Rule 4 of AGENTS.md: the restore script exists before the first removal, not
 # after the last one. If the run dies halfway, the record still works.
 write_restore_headers() {
-    cat > "$RESTORE" <<'SH'
+    if [ ! -s "$RESTORE" ]; then
+        cat > "$RESTORE" <<'SH' || return 1
 #!/usr/bin/env bash
 # Clean Your Mobile - restore script (generated)
 # Puts back everything this session removed. Safe to run more than once.
@@ -168,31 +176,29 @@ ADB="${ADB_BINARY:-adb}"
 run() { if [ -n "${ANDROID_SERIAL:-}" ]; then "$ADB" -s "$ANDROID_SERIAL" "$@"; else "$ADB" "$@"; fi; }
 fail=0
 SH
-    {
-        printf '\n# Device: %s %s, Android %s, build %s\n' "$DEV_BRAND" "$DEV_MODEL" "$DEV_ANDROID" "$DEV_BUILD"
-        printf '# Generated: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        printf 'echo "Restoring packages removed from %s %s..."\n\n' "$DEV_BRAND" "$DEV_MODEL"
-    } >> "$RESTORE"
+        printf '\n# Generated: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$RESTORE" || return 1
+    fi
     chmod +x "$RESTORE" 2>/dev/null || true
 
-    {
-        printf '# Clean Your Mobile - restore script (generated)\n'
-        printf '# Device: %s %s, Android %s\n' "$DEV_BRAND" "$DEV_MODEL" "$DEV_ANDROID"
-        printf '# Generated: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        printf '$ErrorActionPreference = "Continue"\n'
-        printf '$adb = if ($env:ADB_BINARY) { $env:ADB_BINARY } else { "adb" }\n'
-        printf '$fail = 0\n\n'
-    } > "$RESTORE_PS"
+    if [ ! -s "$RESTORE_PS" ]; then
+        {
+            printf '# Clean Your Mobile - restore script (generated)\n'
+            printf '# Generated: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            printf '$ErrorActionPreference = "Continue"\n'
+            printf '$adb = if ($env:ADB_BINARY) { $env:ADB_BINARY } else { "adb" }\n'
+            printf '$fail = 0\n\n'
+        } > "$RESTORE_PS" || return 1
+    fi
 }
 
 # One line per package, appended the moment that package comes off.
 record_restore() {
     local pkg="$1"
     if [ "$METHOD" = "disable" ]; then
-        printf 'echo "  %s"; run shell pm enable --user 0 %s >/dev/null || fail=$((fail+1))\n' "$pkg" "$pkg" >> "$RESTORE"
+        printf 'echo "  %s"; run shell pm enable --user 0 %s >/dev/null || fail=$((fail+1))\n' "$pkg" "$pkg" >> "$RESTORE" || return 1
         printf 'Write-Host "  %s"; & $adb shell pm enable --user 0 %s | Out-Null; if ($LASTEXITCODE -ne 0) { $fail++ }\n' "$pkg" "$pkg" >> "$RESTORE_PS"
     else
-        printf 'echo "  %s"; run shell cmd package install-existing %s >/dev/null || fail=$((fail+1))\n' "$pkg" "$pkg" >> "$RESTORE"
+        printf 'echo "  %s"; run shell cmd package install-existing %s >/dev/null || fail=$((fail+1))\n' "$pkg" "$pkg" >> "$RESTORE" || return 1
         printf 'Write-Host "  %s"; & $adb shell cmd package install-existing %s | Out-Null; if ($LASTEXITCODE -ne 0) { $fail++ }\n' "$pkg" "$pkg" >> "$RESTORE_PS"
     fi
 }
@@ -216,7 +222,7 @@ SH
 }
 
 if [ "$DRY_RUN" = 0 ]; then
-    write_restore_headers
+    write_restore_headers || die "Could not write the restore files."
     log "SESSION start method=$METHOD queue=${#QUEUE[@]} plan=$PLAN"
 fi
 
@@ -270,8 +276,8 @@ remove_one() { # remove_one <pkg> -> prints the device's reply, returns 0 on suc
         reply="$(sh_ "pm disable-user --user 0 $pkg 2>&1" | tr -d '\r' | tr '\n' ' ')"
         [[ "$reply" == *"new state: disabled-user"* ]] && { printf '%s' "$reply"; return 0; }
     else
-        reply="$(sh_ "pm uninstall -k --user 0 $pkg 2>&1" | tr -d '\r' | tr '\n' ' ')"
-        [[ "$reply" == *"Success"* ]] && { printf '%s' "$reply"; return 0; }
+        reply="$(sh_ "pm uninstall -k --user 0 $pkg 2>&1" | tr -d '\r')"
+        [[ "$reply" == "Success" ]] && { printf '%s' "$reply"; return 0; }
     fi
     # Full reply goes to the log; the caller prints the short explanation.
     CYM_LAST_RAW_REPLY="$reply"
@@ -280,11 +286,12 @@ remove_one() { # remove_one <pkg> -> prints the device's reply, returns 0 on suc
 }
 
 verify_gone() { # the package must no longer be enabled for user 0
-    local pkg="$1"
+    local pkg="$1" installed
     if [ "$METHOD" = "disable" ]; then
-        sh_ "pm list packages -d" | grep -qxF "package:$pkg"
+        sh_ "pm list packages -d --user 0" | tr -d '\r' | grep -qxF "package:$pkg"
     else
-        ! sh_ "pm list packages --user 0" | grep -qxF "package:$pkg"
+        installed="$(sh_ "pm list packages --user 0" | tr -d '\r')" || return 1
+        grep -qxF 'package:android' <<< "$installed" && ! grep -qxF "package:$pkg" <<< "$installed"
     fi
 }
 
@@ -296,6 +303,7 @@ for (( i=0; i<TOTAL; i++ )); do
     pkg="${QUEUE[$i]}"
 
     if (( i % BATCH_SIZE == 0 )); then
+        BATCH_CHANGED=()
         info ""
         step "Batch $(( i / BATCH_SIZE + 1 )) of $TOTAL_BATCHES"
     fi
@@ -308,11 +316,16 @@ for (( i=0; i<TOTAL; i++ )); do
         continue
     fi
 
-    if reply="$(remove_one "$pkg")"; then
+    if ! reply="$(block_reason "$pkg")"; then
+        printf '%srefused%s %s\n' "$C_YELLOW" "$C_RESET" "$reply"
+        log "REFUSED $pkg explanation=$reply"
+        FAILED=$(( FAILED + 1 ))
+    elif reply="$(remove_one "$pkg")"; then
+        BATCH_CHANGED+=("$pkg")
+        record_restore "$pkg" || die "Could not append the restore command for $pkg."
         if verify_gone "$pkg"; then
             printf '%sok%s\n' "$C_GREEN" "$C_RESET"
             printf '%s\n' "$pkg" >> "$REMOVED_FILE"
-            record_restore "$pkg"
             log "REMOVED $pkg"
             DONE=$(( DONE + 1 ))
             CONSECUTIVE=0
@@ -321,7 +334,6 @@ for (( i=0; i<TOTAL; i++ )); do
             # restore anyway: a half-applied change is the dangerous one.
             printf '%sunverified%s\n' "$C_YELLOW" "$C_RESET"
             printf '%s\n' "$pkg" >> "$REMOVED_FILE"
-            record_restore "$pkg"
             log "UNVERIFIED $pkg reply=$reply"
             DONE=$(( DONE + 1 ))
             CONSECUTIVE=0
@@ -340,15 +352,14 @@ for (( i=0; i<TOTAL; i++ )); do
             info " Common causes: the package is protected by the ROM, a work"
             info " profile owns it, or the ADB connection dropped."
             ABORTED=1
-            break
         fi
     fi
 
     # Health check at the end of each batch and at the end of the run.
-    if (( (i + 1) % BATCH_SIZE == 0 )) || (( i == TOTAL - 1 )); then
+    if (( (i + 1) % BATCH_SIZE == 0 || i == TOTAL - 1 || ABORTED )); then
         [ "$DRY_RUN" = 1 ] && continue
         printf '  %shealth check%s ' "$C_DIM" "$C_RESET"
-        if health_check; then
+        if health_check && [ "$(home_resolver_count)" -gt 0 ]; then
             printf '%sphone responsive%s\n' "$C_GREEN" "$C_RESET"
             log "HEALTH ok after $(( i + 1 ))"
         else
@@ -358,10 +369,7 @@ for (( i=0; i<TOTAL; i++ )); do
             log "HEALTH failed after $(( i + 1 ))"
             info ""
             info " Attempting to restore this batch..."
-            batch_start=$(( i - (i % BATCH_SIZE) ))
-            for (( j=batch_start; j<=i; j++ )); do
-                p="${QUEUE[$j]}"
-                grep -qxF "$p" "$REMOVED_FILE" || continue
+            for p in "${BATCH_CHANGED[@]}"; do
                 printf '    %s ... ' "$p"
                 if [ "$METHOD" = "disable" ]; then
                     sh_ "pm enable --user 0 $p" >/dev/null 2>&1 && printf 'back\n' || printf 'no answer\n'
@@ -376,6 +384,7 @@ for (( i=0; i<TOTAL; i++ )); do
             break
         fi
     fi
+    [ "$ABORTED" = 1 ] && break
 done
 
 [ "$DRY_RUN" = 0 ] && finish_restore
@@ -385,8 +394,8 @@ if [ "$DRY_RUN" = 0 ]; then
     AFTER_HOME="$(home_resolver_count)"
     if [ "${AFTER_HOME:-0}" -lt 1 ]; then
         info ""
-        err "Nothing answers HOME any more. Restoring the launcher now."
-        sh_ "cmd package install-existing $(sh_ 'pm list packages' | grep -i launcher | head -1 | cut -d: -f2)" >/dev/null 2>&1 || true
+        err "Nothing answers HOME. Use the recorded restore commands."
+        ABORTED=1
         info " Run: bash $RESTORE"
     fi
 fi

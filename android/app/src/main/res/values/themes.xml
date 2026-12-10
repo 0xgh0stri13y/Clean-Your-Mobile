@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <style name="TextAppearance.CYM.Brand" parent="TextAppearance.Material3.TitleLarge">
+        <item name="android:textSize">20sp</item>
+        <item name="android:fontFamily">sans-serif-black</item>
+        <item name="android:letterSpacing">0.06</item>
+    </style>
 
     <!--
       One DayNight theme. The colour names resolve from values/colors.xml or
@@ -8,6 +13,7 @@
     -->
     <style name="Theme.CleanYourMobile" parent="Theme.Material3.DayNight.NoActionBar">
 
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.CYM.Dialog</item>
         <item name="colorPrimary">@color/cym_accent</item>
         <item name="colorOnPrimary">@color/cym_on_accent</item>
         <item name="colorPrimaryContainer">@color/cym_accent_container</item>
@@ -18,9 +24,8 @@
         <item name="colorSecondaryContainer">@color/cym_surface</item>
         <item name="colorOnSecondaryContainer">@color/cym_foreground</item>
 
-        <!-- Surfaces. colorSurface stays equal to the background so cards do
-             not paint a lighter rectangle over the true black. -->
         <item name="android:colorBackground">@color/cym_background</item>
+        <item name="android:windowBackground">@color/cym_background</item>
         <item name="colorSurface">@color/cym_background</item>
         <item name="colorOnSurface">@color/cym_foreground</item>
         <item name="colorSurfaceVariant">@color/cym_surface</item>
@@ -35,9 +40,15 @@
         <item name="colorError">@color/cym_destructive</item>
         <item name="colorOnError">@color/cym_on_destructive</item>
 
-        <!-- Edge to edge: the bars take the background so there is no seam. -->
-        <item name="android:statusBarColor">@color/cym_background</item>
-        <item name="android:navigationBarColor">@color/cym_background</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
 
+    <style name="ThemeOverlay.CYM.Dialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+        <item name="android:windowAnimationStyle">@style/Animation.CYM.Dialog</item>
+    </style>
+    <style name="Animation.CYM.Dialog" parent="@android:style/Animation.Dialog">
+        <item name="android:windowEnterAnimation">@anim/panel_enter</item>
+        <item name="android:windowExitAnimation">@anim/panel_exit</item>
+    </style>
 </resources>

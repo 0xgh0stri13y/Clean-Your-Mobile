@@ -1,0 +1,3 @@
+<resources>
+    <dimen name="screen_gutter">32dp</dimen>
+</resources>
